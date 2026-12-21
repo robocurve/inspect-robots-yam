@@ -299,6 +299,15 @@ class YamConfig(_FromKwargs):
     # true, a 0,0 pitch/roll pin is widened; re-pin by setting this false or
     # pinning at a nonzero epsilon.
     eef_orientation: bool = False
+    # Arm-only stall detection: trips when commanded arm joints freeze for
+    # stall_frozen_steps or sustain torque above stall_effort_ceiling for
+    # stall_effort_steps. Set stall_frozen_steps or stall_effort_ceiling to
+    # None to disable the respective check.
+    stall_frozen_steps: int | None = 15
+    stall_encoder_noise_eps: float = 1e-4
+    stall_settle_tolerance: float = 0.05
+    stall_effort_ceiling: float | None = 12.0
+    stall_effort_steps: int = 15
 
     @classmethod
     def from_kwargs(cls, **flat: Any) -> YamConfig:
@@ -503,6 +512,34 @@ class YamConfig(_FromKwargs):
             or self.settle_timeout_budget < 1
         ):
             raise ValueError("settle_timeout_budget must be a positive integer")
+        if self.stall_frozen_steps is not None and (
+            not isinstance(self.stall_frozen_steps, int)
+            or isinstance(self.stall_frozen_steps, bool)
+            or self.stall_frozen_steps < 1
+        ):
+            raise ValueError("stall_frozen_steps must be a positive integer or None")
+        for name in ("stall_encoder_noise_eps", "stall_settle_tolerance"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not np.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"{name} must be finite and > 0")
+        if self.stall_effort_ceiling is not None and (
+            isinstance(self.stall_effort_ceiling, bool)
+            or not isinstance(self.stall_effort_ceiling, int | float)
+            or not np.isfinite(self.stall_effort_ceiling)
+            or self.stall_effort_ceiling <= 0
+        ):
+            raise ValueError("stall_effort_ceiling must be finite and > 0 when set")
+        if (
+            not isinstance(self.stall_effort_steps, int)
+            or isinstance(self.stall_effort_steps, bool)
+            or self.stall_effort_steps < 1
+        ):
+            raise ValueError("stall_effort_steps must be a positive integer")
         if self.home_pose is not None and len(self.home_pose) != TOTAL_DIM:
             raise ValueError(f"home_pose must have {TOTAL_DIM} entries")
         if self.start_pose is not None and self.home_pose is not None:
