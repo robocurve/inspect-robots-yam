@@ -52,6 +52,7 @@ from inspect_robots_yam._capture_proc import (
 )
 from inspect_robots_yam._i2rt import (
     I2RT_INSTALL_COMMAND,
+    MotorChainMonitor,
     _load_i2rt,
     _load_i2rt_kinematics,
     close_robot_safely,
@@ -303,6 +304,7 @@ def _default_driver_factory(cfg: YamConfig) -> BimanualDriver:  # pragma: no cov
         lambda: _make_arm(cfg.left_channel),
         lambda: _make_arm(cfg.right_channel),
     )
+    monitor = MotorChainMonitor(((cfg.left_channel, left), (cfg.right_channel, right)))
 
     class _Real:
         # A motor control loop that has stopped (CAN fault, driver thread death)
@@ -312,12 +314,20 @@ def _default_driver_factory(cfg: YamConfig) -> BimanualDriver:  # pragma: no cov
         # the operator's, never automatic.
         _fault: str | None = None
 
+        @property
+        def is_faulted(self) -> bool:
+            """Return whether a motor-chain fault or thread death has been detected."""
+            if self._fault is None:
+                self._fault = monitor.check_fault()
+            return self._fault is not None
+
+        def is_alive(self) -> bool:
+            """Return whether both motor control loops and threads remain live."""
+            return not self.is_faulted
+
         def _check_running(self) -> None:
             if self._fault is None:
-                for arm, channel in ((left, cfg.left_channel), (right, cfg.right_channel)):
-                    if not arm.motor_chain.running:
-                        self._fault = f"motor control loop stopped on {channel}"
-                        break
+                self._fault = monitor.check_fault()
             if self._fault is not None:
                 raise EmbodimentFault(self._fault)
 
@@ -363,13 +373,16 @@ def _default_driver_factory(cfg: YamConfig) -> BimanualDriver:  # pragma: no cov
 
         def close(self) -> None:
             errors: list[Exception] = []
-            for arm in (left, right):
-                closer = getattr(arm, "close", None)
-                if callable(closer):
-                    try:
-                        close_robot_safely(arm)
-                    except Exception as exc:
-                        errors.append(exc)
+            try:
+                for arm in (left, right):
+                    closer = getattr(arm, "close", None)
+                    if callable(closer):
+                        try:
+                            close_robot_safely(arm)
+                        except Exception as exc:
+                            errors.append(exc)
+            finally:
+                monitor.close()
             if errors:
                 raise EmbodimentFault(
                     "motor teardown failed; automatic recovery refused"
@@ -1434,6 +1447,14 @@ def _joint_arm_line(side: str, record: Mapping[str, Any]) -> str:
     )
 
 
+def _is_driver_faulted_or_dead(driver: BimanualDriver) -> bool:
+    """Return whether ``driver`` reports an already-faulted or stopped control loop."""
+    if bool(getattr(driver, "is_faulted", False)):
+        return True
+    is_alive = getattr(driver, "is_alive", None)
+    return callable(is_alive) and not bool(is_alive())
+
+
 class YAMEmbodiment:
     """Inspect Robots embodiment for bimanual YAM joint or Cartesian control."""
 
@@ -2271,20 +2292,25 @@ class YAMEmbodiment:
                 return
             try:
                 if self._init_pose is not None:
-                    target = (
-                        np.asarray(self._cfg.rest_pose, dtype=np.float64)
-                        if self._cfg.rest_pose is not None
-                        else self._init_pose
-                    )
-                    if not self._cfg.unattended:
-                        self._status("parking: ramping arms back before torque-off")
-                    try:
-                        self._ramp_to(target)
-                    finally:
-                        # Close the status line even when the ramp faults, so a
-                        # traceback never prints appended to it.
+                    if _is_driver_faulted_or_dead(self._driver):
+                        logger.warning(
+                            "skipping park ramp on close: driver is already faulted or stopped"
+                        )
+                    else:
+                        target = (
+                            np.asarray(self._cfg.rest_pose, dtype=np.float64)
+                            if self._cfg.rest_pose is not None
+                            else self._init_pose
+                        )
                         if not self._cfg.unattended:
-                            self._status(None)
+                            self._status("parking: ramping arms back before torque-off")
+                        try:
+                            self._ramp_to(target)
+                        finally:
+                            # Close the status line even when the ramp faults, so a
+                            # traceback never prints appended to it.
+                            if not self._cfg.unattended:
+                                self._status(None)
             finally:
                 try:
                     self._driver.close()

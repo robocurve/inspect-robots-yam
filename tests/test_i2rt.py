@@ -728,3 +728,143 @@ def test_bring_up_logs_side_markers(caplog: pytest.LogCaptureFixture) -> None:
     assert "left arm bring-up complete" in caplog.text
     assert "right arm bring-up starting" in caplog.text
     assert "right arm bring-up complete" in caplog.text
+
+
+# -- MotorChainMonitor (#155) ------------------------------------------------
+
+
+def test_motor_chain_monitor_detects_dead_thread_while_running_is_still_true() -> None:
+    class QuietExitChain:
+        def __init__(self) -> None:
+            self.running = True
+            self.started = threading.Event()
+            self.exit_event = threading.Event()
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
+            assert self.started.wait(timeout=1.0)
+
+        def _loop(self) -> None:
+            self.started.set()
+            self.exit_event.wait(timeout=1.0)
+
+    class Arm:
+        def __init__(self, chain: QuietExitChain) -> None:
+            self.motor_chain = chain
+
+    chain_left = QuietExitChain()
+    chain_right = QuietExitChain()
+    monitor = i2rt_module.MotorChainMonitor((("can0", Arm(chain_left)), ("can1", Arm(chain_right))))
+    try:
+        assert monitor.is_alive() is True
+        assert monitor.check_fault() is None
+
+        # Simulate thread exiting while motor_chain.running remains True.
+        chain_left.exit_event.set()
+        chain_left.thread.join(timeout=1.0)
+        assert chain_left.running is True
+        assert not chain_left.thread.is_alive()
+
+        fault = monitor.check_fault()
+        assert fault == "motor control loop stopped on can0"
+        assert monitor.is_alive() is False
+    finally:
+        chain_left.exit_event.set()
+        chain_right.exit_event.set()
+        monitor.close()
+
+
+def test_motor_chain_monitor_captures_thread_exception_and_restores_excepthook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed_by_prior: list[str] = []
+
+    def prior_hook(args: threading.ExceptHookArgs) -> None:
+        observed_by_prior.append(f"{args.exc_type.__name__}:{args.exc_value}")
+
+    monkeypatch.setattr(threading, "excepthook", prior_hook)
+
+    class CrashingChain:
+        def __init__(self, exc: BaseException) -> None:
+            self.running = True
+            self.started = threading.Event()
+            self.crash = threading.Event()
+            self._exc = exc
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
+            assert self.started.wait(timeout=1.0)
+
+        def _loop(self) -> None:
+            self.started.set()
+            self.crash.wait(timeout=1.0)
+            raise self._exc
+
+    class Arm:
+        def __init__(self, chain: CrashingChain | None) -> None:
+            self.motor_chain = chain
+
+    chain_left = CrashingChain(RuntimeError("motor id 3 DM error 0x0A"))
+    chain_right = CrashingChain(RuntimeError())
+    monitor = i2rt_module.MotorChainMonitor(
+        (
+            ("can_none", Arm(None)),
+            ("can0", Arm(chain_left)),
+            ("can1", Arm(chain_right)),
+        )
+    )
+    assert threading.excepthook is not prior_hook
+    try:
+        # Unrelated thread exception must be forwarded to prior_hook without poisoning monitor.
+        def unrelated() -> None:
+            raise ValueError("other thread boom")
+
+        other = threading.Thread(target=unrelated, daemon=True)
+        other.start()
+        other.join(timeout=1.0)
+        assert monitor.check_fault() is None
+
+        # Dispatch with thread=None also delegates cleanly without failing.
+        i2rt_module._dispatch_excepthook(
+            threading.ExceptHookArgs((ValueError, ValueError("x"), None, None))
+        )
+
+        # Crash left arm's control thread; monitor captures type + message.
+        chain_left.crash.set()
+        chain_left.thread.join(timeout=1.0)
+        fault = monitor.check_fault()
+        assert fault == "motor control loop stopped on can0: RuntimeError: motor id 3 DM error 0x0A"
+        assert "RuntimeError:motor id 3 DM error 0x0A" in observed_by_prior
+
+        # Crash right arm's control thread with empty exception text -> type name only.
+        chain_right.crash.set()
+        chain_right.thread.join(timeout=1.0)
+        assert monitor._errors["can1"] == "RuntimeError"
+
+        # Recording an exception with exc_value=None also falls back to type name only.
+        monitor._record_thread_exception(chain_right.thread, ValueError, None)
+        assert monitor._errors["can1"] == "ValueError"
+    finally:
+        chain_left.crash.set()
+        chain_right.crash.set()
+        monitor.close()
+
+    assert threading.excepthook is prior_hook
+
+
+def test_motor_chain_monitor_overlapping_lifecycle_and_idempotent_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel_hook = threading.excepthook
+    m1 = i2rt_module.MotorChainMonitor(())
+    m2 = i2rt_module.MotorChainMonitor(())
+    try:
+        assert threading.excepthook is not sentinel_hook
+        m1.close()
+        # Hook stays active while m2 is still open.
+        assert threading.excepthook is not sentinel_hook
+        m1.close()  # idempotent double close
+        m2.close()
+        assert threading.excepthook is sentinel_hook
+    finally:
+        m1.close()
+        m2.close()
+        monkeypatch.setattr(threading, "excepthook", sentinel_hook)
