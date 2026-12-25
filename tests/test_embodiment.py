@@ -2512,3 +2512,196 @@ def test_joint_and_eef_control_are_distinct_policy_interfaces() -> None:
     joint, _ = _lifecycle_embodiment(control_interface="joints")
     eef, _ = _lifecycle_embodiment(control_interface="eef_pos")
     assert check_policy_interfaces([joint.info, eef.info]).ok
+
+
+# -- i2rt liveness and faulted close (#155) ----------------------------------
+
+
+def test_close_skips_park_ramp_when_driver_is_faulted_or_dead(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class FaultedDriver(FakeDriver):
+        def __init__(self, *, faulted: bool = False, alive: bool = True) -> None:
+            super().__init__()
+            self._faulted = faulted
+            self._alive = alive
+
+        @property
+        def is_faulted(self) -> bool:
+            return self._faulted
+
+        def is_alive(self) -> bool:
+            return self._alive
+
+    # 1) is_faulted=True skips parking status and ramp, closes driver + cameras cleanly.
+    drv_faulted = FaultedDriver(faulted=False, alive=True)
+    status: list[str | None] = []
+    cam_closed = {"count": 0}
+
+    class ClosableCameras:
+        def __call__(self, _cfg: YamConfig) -> dict[str, np.ndarray]:
+            return _cameras(_cfg)
+
+        def close(self) -> None:
+            cam_closed["count"] += 1
+
+    emb1 = YAMEmbodiment(
+        YamConfig(cam_height=4, cam_width=4, rest_pose=(0.5,) * 14, rest_secs=0.1),
+        driver_factory=lambda _c: drv_faulted,
+        camera_reader=ClosableCameras(),
+        operator=_operator(),
+        poll_end=lambda: False,
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+        status_fn=status.append,
+    )
+    emb1.reset(Scene(id="s", instruction="x"))
+    commands_after_reset = len(drv_faulted.commands)
+    status.clear()
+    drv_faulted._faulted = True
+
+    with caplog.at_level("WARNING", logger="inspect_robots_yam.embodiment"):
+        emb1.close()
+
+    assert len(drv_faulted.commands) == commands_after_reset
+    assert status == []
+    assert drv_faulted.closed is True
+    assert cam_closed["count"] == 1
+    assert "skipping park ramp on close" in caplog.text
+
+    # 2) is_alive() returning False also skips parking; is_alive() returning True parks.
+    drv_dead = FaultedDriver(faulted=False, alive=True)
+    emb2, _, _ = _build(YamConfig(rest_pose=(0.5,) * 14, rest_secs=0.1), driver=drv_dead)
+    emb2.reset(Scene(id="s", instruction="x"))
+    commands_after_reset = len(drv_dead.commands)
+    drv_dead._alive = False
+    emb2.close()
+    assert len(drv_dead.commands) == commands_after_reset
+    assert drv_dead.closed is True
+
+    drv_alive = FaultedDriver(faulted=False, alive=True)
+    emb3, _, _ = _build(YamConfig(rest_pose=(0.5,) * 14, rest_secs=0.1), driver=drv_alive)
+    emb3.reset(Scene(id="s", instruction="x"))
+    commands_after_reset = len(drv_alive.commands)
+    emb3.close()
+    assert len(drv_alive.commands) > commands_after_reset
+    assert drv_alive.closed is True
+
+
+def test_real_driver_captures_thread_exception_and_closes_without_ramp_fault(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from enum import Enum
+
+    import inspect_robots_yam._i2rt as i2rt_mod
+
+    class FakeGripperType(Enum):
+        LINEAR_4310 = "linear_4310"
+
+    class FakeMotorInterface:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class FakeMotorChain:
+        def __init__(self, channel: str) -> None:
+            self.channel = channel
+            self.running = True
+            self.motor_interface = FakeMotorInterface()
+            self._started = threading.Event()
+            self._crash = threading.Event()
+            self._stop = threading.Event()
+            self.thread = threading.Thread(target=self._control_loop, daemon=True)
+            self.thread.start()
+            assert self._started.wait(timeout=1.0)
+
+        def _control_loop(self) -> None:
+            self._started.set()
+            while self.running and not self._stop.is_set():
+                if self._crash.wait(timeout=0.005):
+                    raise RuntimeError("motor id 4 DM error 0x09")
+
+    class FakeSingleArm:
+        def __init__(self, channel: str) -> None:
+            self.motor_chain = FakeMotorChain(channel)
+            self.closed = False
+
+        def get_joint_pos(self) -> np.ndarray:
+            return np.zeros(7)
+
+        def command_joint_pos(self, target: np.ndarray) -> None:
+            del target
+
+        def close(self) -> None:
+            self.closed = True
+            self.motor_chain.running = False
+            self.motor_chain._stop.set()
+            self.motor_chain.motor_interface.close()
+
+    arms: dict[str, FakeSingleArm] = {}
+
+    def fake_get_yam_robot(*, channel: str, gripper_type: Any, zero_gravity_mode: bool) -> Any:
+        del gripper_type, zero_gravity_mode
+        arm = FakeSingleArm(channel)
+        arms[channel] = arm
+        return arm
+
+    prior_hook = threading.excepthook
+    # Silence pytest's unhandled-thread warning since the test intentionally crashes one arm thread.
+    monkeypatch.setattr(threading, "excepthook", lambda _args: None)
+    monkeypatch.setattr(
+        embodiment_module,
+        "_load_i2rt",
+        lambda: (fake_get_yam_robot, FakeGripperType),
+    )
+    monkeypatch.setattr(i2rt_mod, "_CONTROL_THREAD_JOIN_TIMEOUT", 0.2)
+
+    cam_closed = {"count": 0}
+
+    class ClosableCameras:
+        def __call__(self, _cfg: YamConfig) -> dict[str, np.ndarray]:
+            return _cameras(_cfg)
+
+        def close(self) -> None:
+            cam_closed["count"] += 1
+
+    emb = YAMEmbodiment(
+        YamConfig(cam_height=4, cam_width=4, unattended=True, rest_secs=0.1),
+        camera_reader=ClosableCameras(),
+        operator=_operator(),
+        poll_end=lambda: False,
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+    try:
+        emb.reset(Scene(id="s", instruction="pick"))
+        driver = emb._driver
+        assert driver is not None
+        assert driver.is_alive() is True  # type: ignore[attr-defined]
+        assert driver.is_faulted is False  # type: ignore[attr-defined]
+
+        # Crash left arm control thread while leaving motor_chain.running True.
+        arms["can0"].motor_chain._crash.set()
+        arms["can0"].motor_chain.thread.join(timeout=1.0)
+        assert arms["can0"].motor_chain.running is True
+
+        with pytest.raises(
+            EmbodimentFault,
+            match=r"motor control loop stopped on can0: RuntimeError: motor id 4 DM error 0x09",
+        ):
+            emb.step(Action(data=np.zeros(14)))
+
+        assert driver.is_faulted is True  # type: ignore[attr-defined]
+        assert driver.is_alive() is False  # type: ignore[attr-defined]
+        # close() skips parking ramp and releases arms + cameras cleanly without raising.
+        emb.close()
+        assert arms["can0"].closed is True
+        assert arms["can1"].closed is True
+        assert cam_closed["count"] == 1
+    finally:
+        for arm in arms.values():
+            arm.close()
+        monkeypatch.setattr(threading, "excepthook", prior_hook)

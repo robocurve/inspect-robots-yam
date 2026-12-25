@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
@@ -30,6 +30,115 @@ _CONTROL_THREAD_GRACE_PERIOD = 0.05
 
 logger = logging.getLogger(__name__)
 
+_EXCEPTHOOK_LOCK = threading.Lock()
+_ACTIVE_MONITORS: list[MotorChainMonitor] = []
+_PREVIOUS_EXCEPTHOOK: Callable[[threading.ExceptHookArgs], Any] | None = None
+
+
+def _discover_control_threads(chain: Any) -> list[threading.Thread]:
+    """Return live threads whose bound target belongs to ``chain``."""
+    return [
+        thread
+        for thread in threading.enumerate()
+        if getattr(getattr(thread, "_target", None), "__self__", None) is chain
+    ]
+
+
+def _dispatch_excepthook(args: threading.ExceptHookArgs) -> None:
+    """Capture unhandled control-thread exceptions for active monitors and delegate."""
+    with _EXCEPTHOOK_LOCK:
+        monitors = list(_ACTIVE_MONITORS)
+        previous = _PREVIOUS_EXCEPTHOOK
+    thread = args.thread
+    if thread is not None:
+        for monitor in monitors:
+            monitor._record_thread_exception(thread, args.exc_type, args.exc_value)
+    assert previous is not None
+    previous(args)
+
+
+def _register_monitor(monitor: MotorChainMonitor) -> None:
+    """Register ``monitor`` and install the chained ``threading.excepthook`` if needed."""
+    global _PREVIOUS_EXCEPTHOOK
+    with _EXCEPTHOOK_LOCK:
+        if not _ACTIVE_MONITORS:
+            _PREVIOUS_EXCEPTHOOK = threading.excepthook
+            threading.excepthook = _dispatch_excepthook
+        _ACTIVE_MONITORS.append(monitor)
+
+
+def _unregister_monitor(monitor: MotorChainMonitor) -> None:
+    """Unregister ``monitor`` and restore the prior ``threading.excepthook`` when empty."""
+    global _PREVIOUS_EXCEPTHOOK
+    with _EXCEPTHOOK_LOCK:
+        if monitor not in _ACTIVE_MONITORS:
+            return
+        _ACTIVE_MONITORS.remove(monitor)
+        if not _ACTIVE_MONITORS and _PREVIOUS_EXCEPTHOOK is not None:
+            threading.excepthook = _PREVIOUS_EXCEPTHOOK
+            _PREVIOUS_EXCEPTHOOK = None
+
+
+class MotorChainMonitor:
+    """Monitor I2RT arm motor chains and capture control-thread exceptions.
+
+    Discovers each arm's control loop thread from ``arm.motor_chain`` at
+    initialization time, installs a scoped chained ``threading.excepthook`` to
+    retain the real exception text when a thread crashes, and exposes
+    liveness checks that verify both ``motor_chain.running`` and
+    ``thread.is_alive()``.
+    """
+
+    def __init__(self, arms: Sequence[tuple[str, Any]]) -> None:
+        self._arms: list[tuple[str, Any, list[threading.Thread]]] = []
+        self._thread_channels: dict[threading.Thread, str] = {}
+        self._errors: dict[str, str] = {}
+        self._lock = threading.Lock()
+        for channel, arm in arms:
+            chain = getattr(arm, "motor_chain", None)
+            threads = _discover_control_threads(chain) if chain is not None else []
+            self._arms.append((channel, arm, threads))
+            for thread in threads:
+                self._thread_channels[thread] = channel
+        _register_monitor(self)
+
+    def _record_thread_exception(
+        self,
+        thread: threading.Thread,
+        exc_type: type[BaseException],
+        exc_value: BaseException | None,
+    ) -> None:
+        channel = self._thread_channels.get(thread)
+        if channel is None:
+            return
+        detail = str(exc_value).strip() if exc_value is not None else ""
+        formatted = f"{exc_type.__name__}: {detail}" if detail else exc_type.__name__
+        with self._lock:
+            self._errors[channel] = formatted
+
+    def check_fault(self) -> str | None:
+        """Return a fault description if any monitored chain or control thread stopped."""
+        for channel, arm, threads in self._arms:
+            chain = getattr(arm, "motor_chain", None)
+            if chain is None:
+                continue
+            running = bool(getattr(chain, "running", False))
+            dead = any(not thread.is_alive() for thread in threads)
+            with self._lock:
+                captured = self._errors.get(channel)
+            if not running or dead or captured is not None:
+                base = f"motor control loop stopped on {channel}"
+                return f"{base}: {captured}" if captured is not None else base
+        return None
+
+    def is_alive(self) -> bool:
+        """Return ``True`` while every monitored motor chain and control thread is healthy."""
+        return self.check_fault() is None
+
+    def close(self) -> None:
+        """Unregister this monitor and restore ``threading.excepthook`` when idle."""
+        _unregister_monitor(self)
+
 
 def close_robot_safely(robot: Any) -> None:
     """Close an I2RT robot without racing its control loop against the CAN socket.
@@ -47,11 +156,7 @@ def close_robot_safely(robot: Any) -> None:
         robot.close()
         return
 
-    control_threads = [
-        thread
-        for thread in threading.enumerate()
-        if getattr(getattr(thread, "_target", None), "__self__", None) is chain
-    ]
+    control_threads = _discover_control_threads(chain)
     original_close = chain.motor_interface.close
     close_lock = threading.Lock()
     closed = False
