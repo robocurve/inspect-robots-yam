@@ -874,3 +874,54 @@ def test_per_camera_sizes_pair_and_validate(kind: str) -> None:
 def test_depth_override_requires_a_realsense_slot() -> None:
     with pytest.raises(ValueError, match="top_depth_capture_width/height only apply"):
         YamConfig(top_depth_capture_width=1280, top_depth_capture_height=720)
+
+
+def test_stall_config_defaults_and_opt_outs() -> None:
+    cfg = YamConfig()
+    assert cfg.stall_frozen_steps == 15
+    assert cfg.stall_encoder_noise_eps == pytest.approx(1e-4)
+    assert cfg.stall_settle_tolerance == pytest.approx(0.05)
+    assert cfg.stall_effort_ceiling == pytest.approx(12.0)
+    assert cfg.stall_effort_steps == 15
+
+    disabled = YamConfig.from_kwargs(stall_frozen_steps=None, stall_effort_ceiling=None)
+    assert disabled.stall_frozen_steps is None
+    assert disabled.stall_effort_ceiling is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"stall_frozen_steps": 0}, "stall_frozen_steps must be a positive integer or None"),
+        ({"stall_frozen_steps": -2}, "stall_frozen_steps must be a positive integer or None"),
+        ({"stall_frozen_steps": 1.5}, "stall_frozen_steps must be a positive integer or None"),
+        ({"stall_frozen_steps": True}, "stall_frozen_steps must be a positive integer or None"),
+        ({"stall_frozen_steps": False}, "stall_frozen_steps must be a positive integer or None"),
+        ({"stall_encoder_noise_eps": 0.0}, "stall_encoder_noise_eps must be finite and > 0"),
+        ({"stall_encoder_noise_eps": -1e-4}, "stall_encoder_noise_eps must be finite and > 0"),
+        ({"stall_encoder_noise_eps": np.nan}, "stall_encoder_noise_eps must be finite and > 0"),
+        ({"stall_encoder_noise_eps": np.inf}, "stall_encoder_noise_eps must be finite and > 0"),
+        ({"stall_encoder_noise_eps": True}, "stall_encoder_noise_eps must be finite and > 0"),
+        ({"stall_encoder_noise_eps": None}, "stall_encoder_noise_eps must be finite and > 0"),
+        ({"stall_settle_tolerance": 0.0}, "stall_settle_tolerance must be finite and > 0"),
+        ({"stall_settle_tolerance": -0.05}, "stall_settle_tolerance must be finite and > 0"),
+        ({"stall_settle_tolerance": np.nan}, "stall_settle_tolerance must be finite and > 0"),
+        ({"stall_settle_tolerance": np.inf}, "stall_settle_tolerance must be finite and > 0"),
+        ({"stall_settle_tolerance": False}, "stall_settle_tolerance must be finite and > 0"),
+        ({"stall_settle_tolerance": None}, "stall_settle_tolerance must be finite and > 0"),
+        ({"stall_effort_ceiling": 0.0}, "stall_effort_ceiling must be finite and > 0 when set"),
+        ({"stall_effort_ceiling": -1.0}, "stall_effort_ceiling must be finite and > 0 when set"),
+        ({"stall_effort_ceiling": np.nan}, "stall_effort_ceiling must be finite and > 0 when set"),
+        ({"stall_effort_ceiling": np.inf}, "stall_effort_ceiling must be finite and > 0 when set"),
+        ({"stall_effort_ceiling": True}, "stall_effort_ceiling must be finite and > 0 when set"),
+        ({"stall_effort_steps": 0}, "stall_effort_steps must be a positive integer"),
+        ({"stall_effort_steps": -1}, "stall_effort_steps must be a positive integer"),
+        ({"stall_effort_steps": 2.5}, "stall_effort_steps must be a positive integer"),
+        ({"stall_effort_steps": True}, "stall_effort_steps must be a positive integer"),
+        ({"stall_effort_steps": False}, "stall_effort_steps must be a positive integer"),
+        ({"stall_effort_steps": None}, "stall_effort_steps must be a positive integer"),
+    ],
+)
+def test_stall_config_validation(kwargs: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        YamConfig(**kwargs)  # type: ignore[arg-type]

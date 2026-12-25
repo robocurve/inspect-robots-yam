@@ -2512,3 +2512,180 @@ def test_joint_and_eef_control_are_distinct_policy_interfaces() -> None:
     joint, _ = _lifecycle_embodiment(control_interface="joints")
     eef, _ = _lifecycle_embodiment(control_interface="eef_pos")
     assert check_policy_interfaces([joint.info, eef.info]).ok
+
+
+# -- stall guardrail (#139) --------------------------------------------------
+
+
+def test_stall_frozen_readback_terminates_with_fault_and_skips_park_ramp(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    driver = FakeDriver(state=np.zeros(14))
+    emb, _, _ = _build(
+        YamConfig(
+            stall_frozen_steps=3,
+            stall_effort_ceiling=None,
+            rest_secs=0.1,
+        ),
+        driver=driver,
+    )
+    session = _RecordingSession()
+    emb.connect_operator_session(session)
+    emb.reset(Scene(id="s", instruction="pick"))
+    commands_before = len(driver.commands)
+
+    action = np.zeros(14)
+    action[2] = 0.5
+    with caplog.at_level("WARNING", logger="inspect_robots_yam.embodiment"):
+        assert not emb.step(Action(data=action)).terminated
+        assert not emb.step(Action(data=action)).terminated
+        result = emb.step(Action(data=action))
+
+    assert result.terminated is True
+    assert result.termination_reason == "fault"
+    assert result.info["fault"]["kind"] == "stall"
+    assert result.info["fault"]["reason"] == "joint_readback_frozen"
+    assert result.info["fault"]["slot"] == 2
+    assert result.info["fault"]["label"] == "left_j2"
+    # Must NOT park/ramp when jammed: only the 3 policy step commands were sent.
+    assert len(driver.commands) == commands_before + 3
+    assert session.statuses[-1] is None
+    assert any("stall guardrail" in line and "left_j2" in line for line in session.lines)
+    assert "stall guardrail" in caplog.text
+
+
+def test_stall_sustained_effort_trips_without_report_joint_eff_and_with_report_joint_eff() -> None:
+    lines: list[str] = []
+    effort = np.zeros(14)
+    effort[8] = -18.906
+    # Raw gripper efforts must never false-trip even when huge.
+    effort[6] = 73.0
+    effort[13] = -91.0
+
+    class CountingDriver(EchoDriver):
+        def __init__(self) -> None:
+            super().__init__(effort=effort.copy())
+            self.eff_reads = 0
+
+        def get_joint_eff(self) -> np.ndarray:
+            self.eff_reads += 1
+            return super().get_joint_eff()
+
+    # 1) report_joint_eff=False still monitors arm effort when driver provides get_joint_eff().
+    drv_off = CountingDriver()
+    emb_off = YAMEmbodiment(
+        YamConfig(
+            cam_height=4,
+            cam_width=4,
+            rest_secs=0.1,
+            report_joint_eff=False,
+            stall_frozen_steps=None,
+            stall_effort_ceiling=12.0,
+            stall_effort_steps=2,
+        ),
+        driver_factory=lambda _c: drv_off,
+        camera_reader=_cameras,
+        operator=OperatorIO(input_fn=lambda _p: "", output_fn=lines.append),
+        poll_end=lambda: False,
+        sleep_fn=lambda _s: None,
+        clock=lambda: 0.0,
+    )
+    emb_off.reset(Scene(id="s", instruction="pick"))
+    assert not emb_off.step(Action(data=np.zeros(14))).terminated
+    res_off = emb_off.step(Action(data=np.zeros(14)))
+    assert res_off.terminated is True
+    assert res_off.termination_reason == "fault"
+    assert res_off.info["fault"]["reason"] == "sustained_effort_limit"
+    assert res_off.info["fault"]["slot"] == 8
+    assert res_off.info["fault"]["label"] == "right_j1"
+    assert "joint_eff" not in res_off.observation.state
+    assert drv_off.eff_reads == 2
+    assert any("stall guardrail" in line and "right_j1" in line for line in lines)
+
+    # 2) report_joint_eff=True reuses observation joint_eff without a duplicate CAN read.
+    drv_on = CountingDriver()
+    emb_on, _, _ = _build(
+        YamConfig(
+            rest_secs=0.1,
+            report_joint_eff=True,
+            stall_frozen_steps=None,
+            stall_effort_ceiling=12.0,
+            stall_effort_steps=2,
+        ),
+        driver=drv_on,
+    )
+    emb_on.reset(Scene(id="s", instruction="pick"))  # 1 read in reset _observe
+    assert not emb_on.step(Action(data=np.zeros(14))).terminated  # +1 read
+    res_on = emb_on.step(Action(data=np.zeros(14)))  # +1 read
+    assert res_on.terminated is True
+    assert res_on.termination_reason == "fault"
+    assert "joint_eff" in res_on.observation.state
+    assert drv_on.eff_reads == 3
+
+
+def test_stall_legacy_driver_without_get_joint_eff_and_gripper_effort_no_false_trip() -> None:
+    class LegacyDriver:
+        def get_joint_pos(self) -> np.ndarray:
+            return np.zeros(14)
+
+        def command_joint_pos(self, target: np.ndarray) -> None:
+            del target
+
+        def close(self) -> None:
+            pass
+
+    legacy = LegacyDriver()
+    emb_legacy = YAMEmbodiment(
+        YamConfig(cam_height=4, cam_width=4, report_joint_eff=False),
+        driver_factory=lambda _cfg: cast(BimanualDriver, legacy),
+        camera_reader=_cameras,
+        operator=_operator(),
+        poll_end=lambda: False,
+        sleep_fn=lambda _seconds: None,
+        clock=lambda: 0.0,
+    )
+    emb_legacy.reset(Scene(id="s", instruction="inspect"))
+    for _ in range(5):
+        assert not emb_legacy.step(Action(data=np.zeros(14))).terminated
+
+    # Raw gripper efforts (73, -91) and frozen gripper pos never trip across 20 steps.
+    gripper_eff = np.zeros(14)
+    gripper_eff[6] = 73.0
+    gripper_eff[13] = -91.0
+    drv = FakeDriver(state=np.zeros(14), effort=gripper_eff)
+    emb, _, _ = _build(
+        YamConfig(
+            rest_secs=0.1,
+            report_joint_eff=True,
+            stall_frozen_steps=3,
+            stall_effort_steps=3,
+        ),
+        driver=drv,
+    )
+    emb.reset(Scene(id="s", instruction="grasp"))
+    action = np.zeros(14)
+    action[6] = 0.0
+    action[13] = 0.0
+    for _ in range(20):
+        res = emb.step(Action(data=action))
+        assert not res.terminated
+
+
+def test_stall_monitor_resets_across_episodes() -> None:
+    driver = FakeDriver(state=np.zeros(14))
+    emb, _, _ = _build(
+        YamConfig(stall_frozen_steps=3, stall_effort_ceiling=None, rest_secs=0.1),
+        driver=driver,
+    )
+    action = np.zeros(14)
+    action[1] = 0.5
+
+    emb.reset(Scene(id="s1", instruction="first"))
+    assert not emb.step(Action(data=action)).terminated
+    assert not emb.step(Action(data=action)).terminated
+
+    # New episode must reset the frozen step counter back to 0.
+    emb.reset(Scene(id="s2", instruction="second"))
+    assert not emb.step(Action(data=action)).terminated
+    assert not emb.step(Action(data=action)).terminated
+    assert emb.step(Action(data=action)).terminated

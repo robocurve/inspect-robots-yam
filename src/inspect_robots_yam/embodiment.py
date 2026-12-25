@@ -75,6 +75,7 @@ from inspect_robots_yam.operator import (
     default_poll_end,
     stdin_interactive,
 )
+from inspect_robots_yam.stall_check import StallConfig, StallMonitor
 
 ImageMap = Mapping[str, npt.NDArray[np.uint8]]
 Vec = npt.NDArray[np.float64]
@@ -1634,6 +1635,15 @@ class YAMEmbodiment:
         # settling for the rest of the trial. Cleared at reset() entry.
         self._settle_disabled = False
         self._bound_max_steps: int | None = None
+        self._stall_monitor = StallMonitor(
+            StallConfig(
+                frozen_steps=self._cfg.stall_frozen_steps,
+                encoder_noise_eps=self._cfg.stall_encoder_noise_eps,
+                settle_tolerance=self._cfg.stall_settle_tolerance,
+                effort_ceiling=self._cfg.stall_effort_ceiling,
+                effort_steps=self._cfg.stall_effort_steps,
+            )
+        )
 
         docs = _DOCS_EEF_POS if self._cfg.control_interface == "eef_pos" else _DOCS_JOINTS
         docs_extra = self._cfg.docs_extra.strip()
@@ -1854,6 +1864,7 @@ class YAMEmbodiment:
         self._motor_temp_warned = False
         self._motor_temp_no_data_warned = False
         self._last_motor_temps = None
+        self._stall_monitor.reset()
         # Ahead of the homing settle below, which names the scene if it has to
         # report a budget exhaustion; set later it would report the previous
         # trial's instruction, or None on the first.
@@ -2021,7 +2032,9 @@ class YAMEmbodiment:
         self.num_steps = 0
         self._t_last = self._clock()
         self._t_started = self._t_last
-        return self._observe(scene.instruction)
+        obs = self._observe(scene.instruction)
+        self._stall_monitor.reset(obs.state[packing.STATE_KEY])
+        return obs
 
     def step(self, action: Action) -> StepResult:
         """Clamp + command one action, pace to the control rate, then maybe end."""
@@ -2096,6 +2109,50 @@ class YAMEmbodiment:
         final = isinstance(meta, Mapping) and bool(meta.get("chunk_final"))
         report = self._motion_report(target, obs, final=final)
         obs = replace(obs, extra={**obs.extra, "motion_report": report})
+        stall_eff: npt.ArrayLike | None = obs.state.get("joint_eff")
+        if stall_eff is None and self._cfg.stall_effort_ceiling is not None:
+            get_joint_eff = getattr(driver, "get_joint_eff", None)
+            if callable(get_joint_eff):
+                stall_eff = packing.validate_dim(get_joint_eff())
+        stall_verdict = self._stall_monitor.update(
+            cmd=target,
+            pos=obs.state[packing.STATE_KEY],
+            effort=stall_eff,
+        )
+        if stall_verdict.tripped:
+            assert stall_verdict.worst_slot is not None
+            fault_slot = stall_verdict.worst_slot
+            fault_label, motor_id, channel = self._motor_identity(fault_slot)
+            notice = (
+                f"stall guardrail: ending trial ({fault_label}, motor id {motor_id}, "
+                f"{channel}); {stall_verdict.detail}"
+            )
+            self._status(None)
+            if self._session is not None:
+                self._session.write_line(notice)
+            else:
+                self._operator.output_fn(notice)
+            logger.warning(notice)
+            # Never park or ramp after a stall trip: driving a jammed arm back
+            # toward rest risks worsening mechanical contact or motor overload.
+            return StepResult(
+                observation=obs,
+                terminated=True,
+                termination_reason="fault",
+                info={
+                    **settle_info,
+                    "fault": {
+                        "kind": "stall",
+                        "reason": stall_verdict.reason,
+                        "detail": stall_verdict.detail,
+                        "slot": fault_slot,
+                        "label": fault_label,
+                        "max_pos_delta": stall_verdict.max_pos_delta,
+                        "max_cmd_error": stall_verdict.max_cmd_error,
+                        "max_abs_effort": stall_verdict.max_abs_effort,
+                    },
+                },
+            )
         # Unattended runs have no operator: skip the end poll entirely; the
         # episode runs to the framework's max_steps.
         if not self._cfg.unattended and not self._deferred_operator_end and self._poll_end():
