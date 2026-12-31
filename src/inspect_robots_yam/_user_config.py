@@ -4,8 +4,8 @@ The owner gate recognizes YAM embodiments only when the registered entry-point
 factory is the embodiment class itself. Function factories are deliberately
 treated as non-YAM because checking them would require constructing foreign
 embodiments. Also, the core scalar parser turns an unquoted numeric serial into
-an integer; quote a serial with a leading zero in config.ini so the zero is
-preserved.
+an integer. inspect-robots 1.1 keeps a value with a leading zero as text; on 1.0,
+quote such a serial in config.ini so the zero is preserved.
 """
 
 from __future__ import annotations

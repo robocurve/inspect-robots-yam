@@ -457,14 +457,14 @@ wheels = [
 
 [[package]]
 name = "inspect-robots"
-version = "1.0.0"
+version = "1.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5d/a8/3cd3c6c08fef02d290f088105349d6d073a77192464cd73d12a57b26e270/inspect_robots-1.0.0.tar.gz", hash = "sha256:bce2d906e117d25d3873caf431d4128b99d678fb883b4e505140d0ff9ff73e93", size = 702145, upload-time = "2026-11-04T18:28:41.651Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7f/22/97859064ab1fcb688e3806c181d0483a00831fcf9738d09624b0156cdee4/inspect_robots-1.1.0.tar.gz", hash = "sha256:22d891f68475a6661ddf202ae757b4c7d01c7119475680145dfc452a529082bf", size = 713689, upload-time = "2026-12-24T16:35:05.376Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/63/136dcbc8f058272a8f5430bfbdcd23874c2fc67d6b4cd1f9ad47f8861ca4/inspect_robots-1.0.0-py3-none-any.whl", hash = "sha256:8dbcae9d617cab6198d47828796d6324eced5dff3e47895e2e92dbbba3eb9a7e", size = 277622, upload-time = "2026-11-04T18:28:39.885Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/a1/3125160c29ea56155432014a797336dfd1e892823b318934b7338d265fd9/inspect_robots-1.1.0-py3-none-any.whl", hash = "sha256:4b256a2c399d8ff60e0422fa01583ed2d81bc2fe7e30aa632161afae0b85628f", size = 279181, upload-time = "2026-12-24T16:35:03.526Z" },
 ]
 
 [[package]]
