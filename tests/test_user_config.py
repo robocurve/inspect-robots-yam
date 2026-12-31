@@ -102,7 +102,7 @@ def test_extra_keys_admit_pose_values_without_widening_default_filter(tmp_path: 
     assert load_yam_defaults(
         _env(tmp_path), extra_keys=frozenset({"pose_dir", "start_pose"})
     ) == YamDefaults(
-        {"pose_dir": "7", "start_pose": "42"},
+        {"pose_dir": "007", "start_pose": "42"},
         str(path),
         "yam_arms",
     )
