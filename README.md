@@ -492,6 +492,14 @@ prompts are skipped and every episode runs to `max_steps`, scoring as a failure.
 For attended runs that only want to drop the Enter gates, use `auto_start=true`
 instead; `unattended` wins when both are set.
 
+### Calibrate graders with two drawer trials
+
+[![Watch 25 RoboColosseum drawer trials with a fine-tuned MolmoAct2 on YAM](https://img.shields.io/badge/YAM%20drawer-25%20trial%20videos-785337)](https://physicalysis.com/tools/robocolosseum?arm=yam&model=molmoact2&task=drawer#trialView "View the results on Physicalysis")
+
+In [RoboColosseum’s drawer task](https://arxiv.org/html/2611.02497v1#S8.SS3), the cup must end up inside the drawer **and** the drawer must be closed. Compare two runs of a fine-tuned MolmoAct2 on YAM. Trial 1 succeeded. Trial 2 earned 75% progress and counted as a failure.
+
+Before scoring your own runs, agree on the final state required for success and how to record partial completion. The clips show an external grading example. Your `operator` scorer uses your recorded judgement.
+
 ## Drive the arms with an LLM (agent mode)
 
 With the [inspect-robots-agent](https://github.com/robocurve/inspect-robots/tree/main/plugins/inspect-robots-agent)
